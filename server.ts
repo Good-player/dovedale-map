@@ -43,17 +43,34 @@ const GET_PLAYERS_API_KEY = process.env.GET_PLAYERS_API_KEY;
 if (!GET_PLAYERS_API_KEY)
 	throw new Error(`GET players API key environment variable is missing`);
 
-const staticMiddleware = serveStatic({ root: "./public" });
+const staticMiddleware = serveStatic({ root: "." });
 const cachedStaticMiddleware = serveStatic({
-	root: "./public",
+	root: ".",
 	onFound: (_path, c) => {
 		c.res.headers.set("Cache-Control", "public, max-age=31536000, immutable");
 	},
 });
 
+// The site's static assets now live at the repo root alongside server.ts,
+// package.json, etc. Only these paths are servable - everything else
+// (source, configs, .env) 404s instead of being exposed.
+const ALLOWED_STATIC_PATHS = new Set([
+	"/",
+	"/index.html",
+	"/index.js",
+	"/manifest.json",
+	"/favicon.ico",
+	"/Inter.woff2",
+]);
+
 app.use("*", (c, next) => {
 	if (c.req.path.startsWith("/api/")) return next();
 	const path = c.req.path;
+
+	if (!ALLOWED_STATIC_PATHS.has(path) && !path.startsWith("/images/")) {
+		return c.notFound();
+	}
+
 	if (
 		path.endsWith(".png") ||
 		path.endsWith(".webp") ||
