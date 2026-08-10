@@ -122,8 +122,93 @@ const tooltipElements = {
     headcodeDiv: elements.tooltip.querySelector("#headcode div"),
     trainClass: elements.tooltip.querySelector("#train-class"),
     trainClassDiv: elements.tooltip.querySelector("#train-class div"),
+    trainStatus: elements.tooltip.querySelector("#train-status"),
+    trainStatusDiv: elements.tooltip.querySelector("#train-status div"),
+    eta: elements.tooltip.querySelector("#eta"),
+    etaDiv: elements.tooltip.querySelector("#eta div"),
     server: elements.tooltip.querySelector("#server"),
     serverDiv: elements.tooltip.querySelector("#server div"),
+};
+
+// Station approach/arrival status
+const STATION_ARRIVAL_RADIUS = 600; // world units - considered "at" the station within this range
+const STATION_APPROACH_RADIUS = 4000; // world units - considered "approaching" within this range
+const MIN_SPEED_FOR_ETA = 0.001; // world units per ms (~1 unit/sec) - below this, treat as stopped
+const MAX_ETA_MS = 30 * 60 * 1000; // don't show implausible ETAs
+
+const formatDuration = (ms) => {
+    if (!isFinite(ms) || ms <= 0) return null;
+    const totalSeconds = Math.round(ms / 1000);
+    if (totalSeconds < 60) return `${totalSeconds}s`;
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds % 60;
+    return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+};
+
+const getNearestStation = (worldX, worldY) => {
+    let nearestName = null;
+    let nearestDistance = Infinity;
+    for (const [name, position] of Object.entries(AREA_MARKERS)) {
+        const distance = Math.hypot(position.x - worldX, position.y - worldY);
+        if (distance < nearestDistance) {
+            nearestDistance = distance;
+            nearestName = name;
+        }
+    }
+    return { name: nearestName, distance: nearestDistance };
+};
+
+const getTrainVelocity = (uid) => {
+    const buffer = state.positionBuffer[uid];
+    if (!buffer || buffer.length < 2) return null;
+    const first = buffer[0];
+    const last = buffer[buffer.length - 1];
+    const dt = last.t - first.t;
+    if (dt <= 0) return null;
+    const dx = last.x - first.x;
+    const dy = last.y - first.y;
+    return { vx: dx / dt, vy: dy / dt, speed: Math.hypot(dx, dy) / dt };
+};
+
+const getTrainStatusInfo = (player, uid, displayPos) => {
+    if (!player.trainData) return null;
+    const { headcode } = player.trainData;
+    if (!headcode || headcode === "----" || headcode === "") return null;
+
+    const { name: stationName, distance } = getNearestStation(
+        displayPos.x,
+        displayPos.y,
+    );
+    if (!stationName) return null;
+
+    if (distance <= STATION_ARRIVAL_RADIUS) {
+        return { text: `${headcode} at ${stationName}`, eta: null };
+    }
+
+    if (distance > STATION_APPROACH_RADIUS) return null;
+
+    const velocity = getTrainVelocity(uid);
+    if (!velocity || velocity.speed < MIN_SPEED_FOR_ETA) return null;
+
+    const station = AREA_MARKERS[stationName];
+    const toStationX = station.x - displayPos.x;
+    const toStationY = station.y - displayPos.y;
+    const toStationDist = Math.hypot(toStationX, toStationY) || 1;
+
+    // is the train actually heading towards the station? (within ~60 degrees)
+    const heading =
+        (velocity.vx * toStationX + velocity.vy * toStationY) /
+        (velocity.speed * toStationDist);
+    if (heading < 0.5) return null;
+
+    const etaMs = distance / velocity.speed;
+    if (etaMs > MAX_ETA_MS) return null;
+    const etaText = formatDuration(etaMs);
+
+    return {
+        text: `${headcode} approaching ${stationName}`,
+        eta: etaText ? `ETA ${etaText}` : null,
+    };
 };
 
 // Application State
@@ -332,6 +417,9 @@ const updateTooltip = (player, isPinned = false) => {
     const name = player.username ?? "Unknown";
     if (tooltipElements.playerName) tooltipElements.playerName.textContent = name;
 
+    const uid = getPlayerId(player);
+    const displayPos = getDisplayPosition(uid, player.position ?? { x: 0, y: 0 });
+
     if (player.trainData && Object.keys(player.trainData).length > 0) {
         const { destination, trainClass, headcode } = player.trainData;
 
@@ -357,8 +445,24 @@ const updateTooltip = (player, isPinned = false) => {
         }
 
         if (tooltipElements.trainName) tooltipElements.trainName.style.display = "none";
+
+        const statusInfo = getTrainStatusInfo(player, uid, displayPos);
+        if (statusInfo) {
+            if (tooltipElements.trainStatusDiv) tooltipElements.trainStatusDiv.textContent = statusInfo.text;
+            if (tooltipElements.trainStatus) tooltipElements.trainStatus.style.display = "flex";
+
+            if (statusInfo.eta) {
+                if (tooltipElements.etaDiv) tooltipElements.etaDiv.textContent = statusInfo.eta;
+                if (tooltipElements.eta) tooltipElements.eta.style.display = "flex";
+            } else if (tooltipElements.eta) {
+                tooltipElements.eta.style.display = "none";
+            }
+        } else {
+            if (tooltipElements.trainStatus) tooltipElements.trainStatus.style.display = "none";
+            if (tooltipElements.eta) tooltipElements.eta.style.display = "none";
+        }
     } else {
-        [tooltipElements.destination, tooltipElements.trainName, tooltipElements.headcode, tooltipElements.trainClass].forEach((el) => {
+        [tooltipElements.destination, tooltipElements.trainName, tooltipElements.headcode, tooltipElements.trainClass, tooltipElements.trainStatus, tooltipElements.eta].forEach((el) => {
             if (el) el.style.display = "none";
         });
     }
@@ -382,11 +486,7 @@ const updateTooltip = (player, isPinned = false) => {
     }
 
     // Position tooltip at current display (interpolated) position
-    const tooltipDisplayPos = getDisplayPosition(
-        getPlayerId(player),
-        player.position ?? { x: 0, y: 0 },
-    );
-    const baseCanvasPosition = worldToCanvas(tooltipDisplayPos.x, tooltipDisplayPos.y);
+    const baseCanvasPosition = worldToCanvas(displayPos.x, displayPos.y);
     const transform = context.getTransform();
 
     const screenX =
